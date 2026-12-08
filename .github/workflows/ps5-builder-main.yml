@@ -81,9 +81,9 @@ jobs:
           bash tools/setup-native-dependencies.sh
           make -j4 || { test -x build/host/ps5-native-tool && test -s runtime/libc.prx; }
       - name: RADV with main's patches
-        run: uv run python tools/ps5/build_radv.py --stack "$STACK"
+        run: python3 tools/ps5/build_radv.py --stack "$STACK"
       - name: Runtime object (build_game.py --inventory, no console profile)
-        run: uv run tools/ps5/build_game.py --stack "$STACK" --include build/win/deps/include --inventory --pgo-use-runtime none --jobs 4
+        run: python3 tools/ps5/build_game.py --stack "$STACK" --include build/win/deps/include --inventory --pgo-use-runtime none --jobs 4
       - name: Collect
         run: |
           mkdir -p out/lib

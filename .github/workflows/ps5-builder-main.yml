@@ -129,7 +129,8 @@ jobs:
           cp rt/lib/libvulkan_radeon.ps5.a "$bundle/lib/"
           [ -f rt/lib/PROVENANCE.txt ] && cp rt/lib/PROVENANCE.txt "$bundle/lib/"
           cp build/dist/windows/mkw.exe "$stage/mkw.exe"
-          for f in build/dist/windows/*.dll; do cp "$f" "$stage/"; done
+          ls -la build/dist/windows
+          for f in build/dist/windows/*.dll; do [ -f "$f" ] && cp "$f" "$stage/"; done
           [ -f build/dist/windows/setup/lib/libmkw.dll.a ] && cp build/dist/windows/setup/lib/libmkw.dll.a "$stage/setup/lib/"
           uv run python - "$stage" "$VERSION" <<'PY'
           import json, sys

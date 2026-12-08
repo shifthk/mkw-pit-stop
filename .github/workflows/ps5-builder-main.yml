@@ -1,0 +1,162 @@
+name: PS5 builder from main
+
+# Builds a Windows PS5 builder from this checkout: main's runtime object (loader-inventory.o), RADV with
+# main's patches, main's setup sources and launcher, over the 0.4.3 release's SDK libraries and toolchain
+# (same SDK, Vulkan and Mesa pins). The runtime is built without the console PGO profile (not in git).
+on:
+  workflow_dispatch:
+  push:
+    branches: [artifact-build]
+
+permissions:
+  contents: read
+
+env:
+  VMA_URL: https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h
+  VMA_SHA256: 8487b7995ad3b263eb73bc5b9a77d71aa69b6bef5d58a715c02d2663afd81f1a
+  BASE_RELEASE: ps5-0.4.3
+  BASE_ZIP: mkw-pit-stop-0.4.3-ps5-builder-windows-x86_64.zip
+  VERSION: 0.4.4
+
+jobs:
+  launcher:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git ccache ninja cmake binutils uv python 7zip
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: llvm-mingw and the Windows libraries
+        run: uv run tools/build/windeps.py
+      - name: mkw.exe
+        run: uv run tools/build/build.py --target windows --dist --runtime-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: build/dist/windows
+          retention-days: 7
+
+  ps5:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 240
+    env:
+      STACK: /stack
+    steps:
+      - name: Tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git clang llvm lld cmake ninja meson glslang \
+            python-mako python-yaml python-packaging python-setuptools spirv-tools spirv-headers \
+            spirv-llvm-translator libclc vulkan-headers shaderc rsync libxml2 elfutils xxd uv python \
+            wget curl unzip patch zstd ccache 7zip binutils
+          clang --version | head -1
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git config --global --add safe.directory '*'
+      - name: Pinned PS5 checkouts
+        run: |
+          set -euxo pipefail
+          mkdir -p "$STACK"
+          clone() { git clone -q "https://github.com/mihawk-99/$1" "$STACK/$1"; git -C "$STACK/$1" checkout -q "$2"; }
+          clone PS5_VulkanTemplate 91179df760df1e6c6f2d4d172bc435319d79ff3c
+          git -C "$STACK/PS5_VulkanTemplate" submodule update --init external/glm
+          clone PS5_Vulkan 7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc
+          clone PS5_Mesa 0f86253f674c425052948eb3cb116c81e646a734
+          clone PS5_PayloadSDK 611893fc25ef3e138f5bc2c90d829d8b58174cd2
+          git -C "$STACK/PS5_PayloadSDK" fetch -q origin b83202be73e930050e00de0f1b4d9ec46c0391bf
+      - name: Headers (VMA, and the portable headers windeps.py fetches)
+        run: |
+          mkdir -p scratchpad/vma
+          curl -sSfL -o scratchpad/vma/vk_mem_alloc.h "$VMA_URL"
+          echo "$VMA_SHA256  scratchpad/vma/vk_mem_alloc.h" | sha256sum -c
+          uv run tools/build/windeps.py
+          ls build/win/deps/include
+      - name: PS5_Vulkan native dependencies, host tool and libc.prx
+        working-directory: /stack/PS5_Vulkan
+        run: |
+          bash tools/setup-native-dependencies.sh
+          make -j4 || { test -x build/host/ps5-native-tool && test -s runtime/libc.prx; }
+      - name: RADV with main's patches
+        run: uv run python tools/ps5/build_radv.py --stack "$STACK"
+      - name: Runtime object (build_game.py --inventory, no console profile)
+        run: uv run tools/ps5/build_game.py --stack "$STACK" --include build/win/deps/include --inventory --pgo-use-runtime none --jobs 4
+      - name: Collect
+        run: |
+          mkdir -p out/lib
+          cp build/ps5-game/inventory-objects/loader-inventory.o build/ps5-game/inventory-objects/runtime-build.json out/
+          cp "$STACK/PS5_Vulkan/.deps/native/radv-release/lib/libvulkan_radeon.ps5.a" out/lib/
+          cp "$STACK/PS5_Vulkan/.deps/native/radv-release/PROVENANCE.txt" out/lib/ || true
+          ls -la out out/lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-runtime
+          path: out
+          retention-days: 7
+
+  package:
+    needs: [launcher, ps5]
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git uv python unzip zip curl
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/download-artifact@v4
+        with: {name: dist-windows, path: build/dist/windows}
+      - uses: actions/download-artifact@v4
+        with: {name: ps5-runtime, path: rt}
+      - name: The 0.4.3 Windows builder
+        run: |
+          curl -sSfL -o base.zip "https://github.com/exploitizm/mkw-pit-stop/releases/download/$BASE_RELEASE/$BASE_ZIP"
+          unzip -q base.zip -d base
+          ls base
+      - name: Swap in main
+        run: |
+          set -euxo pipefail
+          top=$(ls base | head -1)
+          stage="stage/mkw-pit-stop-$VERSION-main-$(git rev-parse --short HEAD)"
+          mkdir -p stage && mv "base/$top" "$stage"
+          bundle="$stage/setup/ps5-bundle"
+          rm -rf "$stage/setup/src"
+          cp rt/loader-inventory.o "$bundle/loader-inventory.o"
+          cp rt/lib/libvulkan_radeon.ps5.a "$bundle/lib/"
+          [ -f rt/lib/PROVENANCE.txt ] && cp rt/lib/PROVENANCE.txt "$bundle/lib/"
+          cp build/dist/windows/mkw.exe "$stage/mkw.exe"
+          for f in build/dist/windows/*.dll; do cp "$f" "$stage/"; done
+          [ -f build/dist/windows/setup/lib/libmkw.dll.a ] && cp build/dist/windows/setup/lib/libmkw.dll.a "$stage/setup/lib/"
+          uv run python - "$stage" "$VERSION" <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path[:0] = ["tools/build", "tools/ps5", "tools/prepare", "recomp"]
+          import release_ps5, build
+          stage, version = Path(sys.argv[1]), sys.argv[2]
+          bundle = stage / "setup/ps5-bundle"
+          release_ps5.copy_sources(stage / "setup/src")
+          rb = json.loads(Path("rt/runtime-build.json").read_text())
+          kind = ("pgo" if rb.get("pgo") == "use" else "plain") + ("+lto" if rb.get("lto") == "thin" else "")
+          (bundle / "pitstop-runtime.json").write_text(json.dumps({
+              "title_id": release_ps5.TITLE_ID, "port_version": version,
+              "rt_game_id": build.game_id(release_ps5.PROFILE), "profile": release_ps5.PROFILE,
+              "runtime_build": kind}, indent=2) + "\n")
+          p = bundle / "sce_sys/param.json"
+          param = json.loads(p.read_text())
+          param["contentVersion"] = release_ps5.content_version(version)
+          p.write_text(json.dumps(param, indent=2) + "\n")
+          errors = release_ps5.check_no_game_ps5(stage)
+          for e in errors:
+              print("FAIL:", e)
+          sys.exit(1 if errors else 0)
+          PY
+          cat "$bundle/pitstop-runtime.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mkw-pit-stop-ps5-builder-windows-main
+          path: stage
+          retention-days: 14
